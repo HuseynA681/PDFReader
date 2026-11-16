@@ -1,0 +1,56 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Generate native iOS Xcode project
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install
+
+      - name: Build unsigned iOS archive
+        working-directory: ios
+        run: |
+          xcodebuild -workspace PresentationReader.xcworkspace \
+            -scheme PresentationReader \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath $PWD/build/PresentationReader.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package into unsigned .ipa
+        working-directory: ios/build
+        run: |
+          mkdir -p Payload
+          cp -r PresentationReader.xcarchive/Products/Applications/*.app Payload/
+          zip -r DadReader.ipa Payload
+
+      - name: Upload DadReader.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: DadReader-iOS
+          path: ios/build/DadReader.ipa

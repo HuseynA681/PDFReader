@@ -1,0 +1,15 @@
+{
+  "expo": {
+    "name": "Presentation Reader",
+    "slug": "dad-reader",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.dadreader.presentation2026",
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"]
+      }
+    }
+  }
+}
