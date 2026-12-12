@@ -14,6 +14,7 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
+import { setAudioModeAsync } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { WebView } from 'react-native-webview';
 import { extractTextFromPdfBytes } from './utils/pdfTextExtractor';
@@ -31,6 +32,9 @@ const languageNames =
 function formatLangLabel(langCode) {
   if (!langCode) return 'Unknown';
   const normalized = langCode.replace('_', '-');
+  if (normalized.toLowerCase().startsWith('az')) {
+    return `Azerbaijani · ${normalized}`;
+  }
   const [baseLang, region] = normalized.split('-');
 
   let langLabel = baseLang.toUpperCase();
@@ -65,6 +69,11 @@ function formatFileSize(bytes) {
 
 function pickBestVoiceForLang(voices, langCode) {
   const matching = voices.filter((v) => v.lang === langCode);
+  if (!matching.length && langCode.toLowerCase().startsWith('az')) {
+    // iOS may not provide an Azerbaijani system voice. Use Turkish as the
+    // closest installed fallback so Azerbaijani remains selectable.
+    return voices.find((v) => v.lang.toLowerCase().startsWith('tr')) || null;
+  }
   if (!matching.length) return null;
 
   if (langCode.toLowerCase().startsWith('az')) {
@@ -99,6 +108,28 @@ function pickDefaultVoice(voices) {
   const anyTr = voices.find((v) => v.lang.toLowerCase().startsWith('tr'));
   const anyEn = voices.find((v) => v.lang.toLowerCase().startsWith('en'));
   return babek || anyAz || anyTr || anyEn || voices[0];
+}
+
+function normalizeAzerbaijaniForTurkishSpeech(text) {
+  // Approximate Azerbaijani-only letters with sounds a Turkish voice knows.
+  const normalizedText = text
+    // Also handle these two characters when PDF text was decoded with the
+    // legacy encoding used by an earlier version of the reader.
+    .replace(/\u0419\u2122/g, 'e')
+    .replace(/\u0416\u040F/g, 'E');
+  return normalizedText.replace(/[\u0259\u018FxXqQwW]/g, (letter) => {
+    const replacements = {
+      '\u0259': 'e',
+      '\u018F': 'E',
+      x: 'h',
+      X: 'H',
+      q: 'g',
+      Q: 'G',
+      w: 'v',
+      W: 'V',
+    };
+    return replacements[letter];
+  });
 }
 
 async function fetchNormalizedVoices() {
@@ -304,6 +335,12 @@ export default function App() {
     const uniqueLangs = Array.from(
       new Set(allVoices.map((v) => v.lang).filter(Boolean))
     );
+    if (
+      allVoices.some((v) => v.lang.toLowerCase().startsWith('tr')) &&
+      !uniqueLangs.some((lang) => lang.toLowerCase().startsWith('az'))
+    ) {
+      uniqueLangs.push('az-AZ');
+    }
     return uniqueLangs.sort((a, b) => {
       const aIsAz = a.toLowerCase().startsWith('az') ? -1 : 0;
       const bIsAz = b.toLowerCase().startsWith('az') ? -1 : 0;
@@ -318,6 +355,12 @@ export default function App() {
   }, [allVoices]);
 
   const voicesForSelectedLang = useMemo(() => {
+    if (
+      selectedLang.toLowerCase().startsWith('az') &&
+      !allVoices.some((v) => v.lang.toLowerCase().startsWith('az'))
+    ) {
+      return allVoices.filter((v) => v.lang.toLowerCase().startsWith('tr'));
+    }
     return allVoices.filter((v) => v.lang === selectedLang);
   }, [allVoices, selectedLang]);
 
@@ -483,6 +526,24 @@ export default function App() {
 
     setOpenMenu(null);
 
+    // Reading aloud is core playback, so iOS must use an audio session that
+    // remains audible when the Ring/Silent switch is set to Silent.
+    if (Platform.OS === 'ios') {
+      try {
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          shouldPlayInBackground: true,
+          interruptionMode: 'duckOthers',
+        });
+      } catch (err) {
+        Alert.alert(
+          'Audio Setup Error',
+          err?.message || 'Unable to prepare audio playback on this iPhone.'
+        );
+        return;
+      }
+    }
+
     const wasActive =
       speechStatus !== 'idle' ||
       (Platform.OS === 'web' &&
@@ -500,10 +561,13 @@ export default function App() {
     }
 
     const sessionId = speechSessionRef.current;
-    const isTurkishVoice =
-      activeVoiceObj && activeVoiceObj.lang.toLowerCase().startsWith('tr');
-    const textToRead = isTurkishVoice
-      ? cleanText.replace(/ə/g, 'e').replace(/Ə/g, 'E')
+    const usesTurkishVoice = activeVoiceObj?.lang.toLowerCase().startsWith('tr');
+    const isAzerbaijaniWithTurkishVoice =
+      usesTurkishVoice &&
+      (selectedLang.toLowerCase().startsWith('az') ||
+        /[\u0259\u018F]/.test(cleanText));
+    const textToRead = isAzerbaijaniWithTurkishVoice
+      ? normalizeAzerbaijaniForTurkishSpeech(cleanText)
       : cleanText;
 
     const platformMax =
@@ -543,7 +607,7 @@ export default function App() {
         let res = await speakChunkWeb(
           chunks[i],
           matchedNative,
-          selectedLang,
+          activeVoiceObj?.lang || selectedLang,
           speed
         );
 
@@ -556,7 +620,12 @@ export default function App() {
           speechSessionRef.current === sessionId
         ) {
           matchedNative = null;
-          res = await speakChunkWeb(chunks[i], null, selectedLang, speed);
+          res = await speakChunkWeb(
+            chunks[i],
+            null,
+            activeVoiceObj?.lang || selectedLang,
+            speed
+          );
         }
 
         if (
@@ -828,7 +897,8 @@ export default function App() {
               Settings → Accessibility → Spoken Content → Voices.
             </Text>
           ) : (
-            <View style={styles.dropdownGroup}>
+            <>
+              <View style={styles.dropdownGroup}>
               <View>
                 <Text style={styles.subLabel}>Language</Text>
                 <TouchableOpacity
@@ -910,7 +980,15 @@ export default function App() {
                   </ScrollView>
                 )}
               </View>
-            </View>
+              </View>
+              {selectedLang.toLowerCase().startsWith('az') &&
+                !allVoices.some((v) => v.lang.toLowerCase().startsWith('az')) && (
+                  <Text style={styles.hintText}>
+                    Azerbaijani uses your installed Turkish voice with Azerbaijani
+                    letters adjusted for Turkish pronunciation.
+                  </Text>
+                )}
+            </>
           )}
         </View>
 
