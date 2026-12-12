@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   StyleSheet, Text, View, TouchableOpacity, TextInput,
   SafeAreaView, Alert, ActivityIndicator, ScrollView, Platform
@@ -41,69 +41,109 @@ const PDF_EXTRACTOR_HTML = `
 </html>
 `;
 
+const regionNames =
+  typeof Intl !== 'undefined' && Intl.DisplayNames
+    ? new Intl.DisplayNames(['en'], { type: 'region' })
+    : null;
+
+const languageNames =
+  typeof Intl !== 'undefined' && Intl.DisplayNames
+    ? new Intl.DisplayNames(['en'], { type: 'language' })
+    : null;
+
+function formatLangLabel(langCode) {
+  if (!langCode) return 'Unknown';
+  const normalized = langCode.replace('_', '-');
+  const [baseLang, region] = normalized.split('-');
+
+  let langLabel = baseLang.toUpperCase();
+  try {
+    if (languageNames && baseLang) {
+      langLabel = languageNames.of(baseLang) || langLabel;
+    }
+  } catch (e) {}
+
+  let regionLabel = '';
+  try {
+    if (regionNames && region) {
+      regionLabel = regionNames.of(region.toUpperCase()) || region.toUpperCase();
+    }
+  } catch (e) {}
+
+  return regionLabel ? `${langLabel} (${regionLabel}) · ${normalized}` : `${langLabel} · ${normalized}`;
+}
+
 export default function App() {
   const [fileName, setFileName] = useState('No PDF selected');
   const [extractedText, setExtractedText] = useState('');
   const [isExtracting, setIsExtracting] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speed, setSpeed] = useState(1.0);
-  const [availableVoices, setAvailableVoices] = useState([]);
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState('');
+
+  const [allVoices, setAllVoices] = useState([]);
+  const [selectedLang, setSelectedLang] = useState('');
+  const [selectedVoiceId, setSelectedVoiceId] = useState('');
+  const [openMenu, setOpenMenu] = useState(null); // 'lang' | 'voice' | null
 
   const webViewRef = useRef(null);
   const stopFlagRef = useRef(false);
 
+  const pickBestVoiceForLang = (voices, langCode) => {
+    const matching = voices.filter(v => v.lang === langCode);
+    if (!matching.length) return null;
+
+    if (langCode.toLowerCase().startsWith('az')) {
+      return (
+        matching.find(v => v.name.toLowerCase().includes('babek')) ||
+        matching.find(v => !v.name.toLowerCase().includes('banu')) ||
+        matching[0]
+      );
+    }
+
+    if (langCode.toLowerCase().startsWith('tr')) {
+      return (
+        matching.find(v => v.name.toLowerCase().includes('ahmet') || v.name.toLowerCase().includes('cem')) ||
+        matching[0]
+      );
+    }
+
+    return matching[0];
+  };
+
   const loadVoices = async () => {
+    let normalizedVoices = [];
+
     if (Platform.OS === 'web' && 'speechSynthesis' in window) {
       const voices = window.speechSynthesis.getVoices();
       if (!voices.length) return;
-
-      const azTrVoices = voices.filter(
-        v => v.lang.toLowerCase().includes('az') || v.lang.toLowerCase().includes('tr')
-      );
-      const listToShow = azTrVoices.length > 0 ? azTrVoices : voices.slice(0, 8);
-
-      setAvailableVoices(
-        listToShow.map(v => ({
-          id: v.voiceURI,
-          name: v.name,
-          lang: v.lang,
-        }))
-      );
-
-      // Forcefully prioritize Babek (Azerbaijani Male) over Banu (Female)
-      const best =
-        voices.find(v => v.lang.toLowerCase().includes('az') && v.name.toLowerCase().includes('babek')) ||
-        voices.find(v => v.name.toLowerCase().includes('babek')) ||
-        voices.find(v => v.lang.toLowerCase().includes('az') && !v.name.toLowerCase().includes('banu')) ||
-        voices.find(v => v.lang.toLowerCase().includes('tr') && (v.name.toLowerCase().includes('ahmet') || v.name.toLowerCase().includes('cem'))) ||
-        voices.find(v => v.lang.toLowerCase().includes('tr'));
-
-      if (best && !selectedVoiceURI) {
-        setSelectedVoiceURI(best.voiceURI);
-      }
+      normalizedVoices = voices.map((v, idx) => ({
+        id: v.voiceURI || `${v.name}-${v.lang}-${idx}`,
+        name: v.name,
+        lang: v.lang,
+      }));
     } else {
       const voices = await Speech.getAvailableVoicesAsync();
-      const azTrVoices = voices.filter(
-        v => v.language.toLowerCase().startsWith('az') || v.language.toLowerCase().startsWith('tr')
+      if (!voices.length) return;
+      normalizedVoices = voices.map((v, idx) => ({
+        id: v.identifier || `${v.name}-${v.language}-${idx}`,
+        name: v.name,
+        lang: v.language,
+      }));
+    }
+
+    setAllVoices(normalizedVoices);
+
+    if (!selectedLang) {
+      const babek = normalizedVoices.find(
+        v => v.lang.toLowerCase().startsWith('az') && v.name.toLowerCase().includes('babek')
       );
-      const listToShow = azTrVoices.length > 0 ? azTrVoices : voices.slice(0, 8);
+      const anyAz = normalizedVoices.find(v => v.lang.toLowerCase().startsWith('az'));
+      const anyTr = normalizedVoices.find(v => v.lang.toLowerCase().startsWith('tr'));
+      const defaultVoice = babek || anyAz || anyTr || normalizedVoices[0];
 
-      setAvailableVoices(
-        listToShow.map(v => ({
-          id: v.identifier,
-          name: v.name,
-          lang: v.language,
-        }))
-      );
-
-      const best =
-        voices.find(v => v.language.toLowerCase().startsWith('az')) ||
-        voices.find(v => v.language.toLowerCase().startsWith('tr') && (v.name.toLowerCase().includes('cem') || v.name.toLowerCase().includes('ahmet'))) ||
-        voices.find(v => v.language.toLowerCase().startsWith('tr'));
-
-      if (best && !selectedVoiceURI) {
-        setSelectedVoiceURI(best.identifier);
+      if (defaultVoice) {
+        setSelectedLang(defaultVoice.lang);
+        setSelectedVoiceId(defaultVoice.id);
       }
     }
   };
@@ -116,6 +156,41 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, []);
+
+  const languages = useMemo(() => {
+    const uniqueLangs = Array.from(new Set(allVoices.map(v => v.lang).filter(Boolean)));
+    return uniqueLangs.sort((a, b) => {
+      const aIsAz = a.toLowerCase().startsWith('az') ? -1 : 0;
+      const bIsAz = b.toLowerCase().startsWith('az') ? -1 : 0;
+      if (aIsAz !== bIsAz) return aIsAz - bIsAz;
+
+      const aIsEn = a.toLowerCase().startsWith('en') ? -1 : 0;
+      const bIsEn = b.toLowerCase().startsWith('en') ? -1 : 0;
+      if (aIsEn !== bIsEn) return aIsEn - bIsEn;
+
+      return formatLangLabel(a).localeCompare(formatLangLabel(b));
+    });
+  }, [allVoices]);
+
+  const voicesForSelectedLang = useMemo(() => {
+    return allVoices.filter(v => v.lang === selectedLang);
+  }, [allVoices, selectedLang]);
+
+  const activeVoiceObj = useMemo(() => {
+    return allVoices.find(v => v.id === selectedVoiceId) || voicesForSelectedLang[0] || null;
+  }, [allVoices, selectedVoiceId, voicesForSelectedLang]);
+
+  const handleSelectLanguage = (langCode) => {
+    setSelectedLang(langCode);
+    const best = pickBestVoiceForLang(allVoices, langCode);
+    setSelectedVoiceId(best ? best.id : '');
+    setOpenMenu(null);
+  };
+
+  const handleSelectVoice = (voiceId) => {
+    setSelectedVoiceId(voiceId);
+    setOpenMenu(null);
+  };
 
   const pickPDF = async () => {
     try {
@@ -190,6 +265,12 @@ export default function App() {
     if (!cleanText) return;
 
     stopFlagRef.current = false;
+    setOpenMenu(null);
+
+    const isTurkishVoice = activeVoiceObj && activeVoiceObj.lang.toLowerCase().startsWith('tr');
+    const textToRead = isTurkishVoice
+      ? cleanText.replace(/ə/g, 'e').replace(/Ə/g, 'E')
+      : cleanText;
 
     if (Platform.OS === 'web') {
       if (!('speechSynthesis' in window)) {
@@ -200,13 +281,11 @@ export default function App() {
       window.speechSynthesis.cancel();
       setIsSpeaking(true);
 
-      const voices = window.speechSynthesis.getVoices();
-      const chosenVoice = voices.find(v => v.voiceURI === selectedVoiceURI);
-
-      const isTurkishVoice = chosenVoice && chosenVoice.lang.toLowerCase().startsWith('tr');
-      const textToRead = isTurkishVoice
-        ? cleanText.replace(/ə/g, 'e').replace(/Ə/g, 'E')
-        : cleanText;
+      const nativeVoices = window.speechSynthesis.getVoices();
+      const matchedNative = activeVoiceObj
+        ? nativeVoices.find(v => v.name === activeVoiceObj.name && v.lang === activeVoiceObj.lang) ||
+          nativeVoices.find(v => v.voiceURI === activeVoiceObj.id)
+        : null;
 
       const chunks = textToRead.match(/[^.!?]+[.!?]+|[^.!?]+/g) || [textToRead];
 
@@ -217,11 +296,11 @@ export default function App() {
 
         await new Promise((resolve) => {
           const utterance = new SpeechSynthesisUtterance(part);
-          if (chosenVoice) {
-            utterance.voice = chosenVoice;
-            utterance.lang = chosenVoice.lang;
-          } else {
-            utterance.lang = 'az-AZ';
+          if (matchedNative) {
+            utterance.voice = matchedNative;
+            utterance.lang = matchedNative.lang;
+          } else if (selectedLang) {
+            utterance.lang = selectedLang;
           }
           utterance.rate = speed;
 
@@ -236,15 +315,9 @@ export default function App() {
       setIsSpeaking(false);
     } else {
       setIsSpeaking(true);
-      const chosenVoice = availableVoices.find(v => v.id === selectedVoiceURI);
-      const isTurkishVoice = chosenVoice && chosenVoice.lang.toLowerCase().startsWith('tr');
-      const textToRead = isTurkishVoice
-        ? cleanText.replace(/ə/g, 'e').replace(/Ə/g, 'E')
-        : cleanText;
-
       Speech.speak(textToRead, {
-        voice: chosenVoice ? chosenVoice.id : undefined,
-        language: chosenVoice ? chosenVoice.lang : 'az-AZ',
+        voice: activeVoiceObj ? activeVoiceObj.id : undefined,
+        language: activeVoiceObj ? activeVoiceObj.lang : selectedLang || undefined,
         rate: speed,
         onDone: () => setIsSpeaking(false),
         onStopped: () => setIsSpeaking(false),
@@ -259,7 +332,7 @@ export default function App() {
 
   return (
     <SafeAreaView style={styles.container}>
-      <ScrollView contentContainerStyle={styles.scroll}>
+      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
         <Text style={styles.title}>Presentation Reader</Text>
         <Text style={styles.subtitle}>Pick your presentation PDF to listen aloud</Text>
 
@@ -275,36 +348,88 @@ export default function App() {
           </TouchableOpacity>
         </View>
 
-        {/* Voice Selector Card */}
+        {/* Compact Language & Voice Dropdown Card */}
         <View style={styles.card}>
           <View style={styles.rowBetween}>
-            <Text style={styles.label}>Select Voice ({availableVoices.length} found)</Text>
+            <Text style={styles.label}>
+              Language & Voice ({languages.length} langs · {allVoices.length} voices)
+            </Text>
             <TouchableOpacity onPress={loadVoices}>
               <Text style={styles.refreshLink}>↻ Refresh</Text>
             </TouchableOpacity>
           </View>
 
-          {availableVoices.length === 0 ? (
+          {languages.length === 0 ? (
             <Text style={styles.hintText}>
-              No AZ/TR voices detected yet. Ensure you are online in Edge and tap Refresh.
+              Loading system voices... If none appear, tap Refresh or check browser/device voice settings.
             </Text>
           ) : (
-            <View style={{ gap: 8 }}>
-              {availableVoices.map((v) => {
-                const isSelected = v.id === selectedVoiceURI;
-                return (
-                  <TouchableOpacity
-                    key={v.id}
-                    style={[styles.voiceOption, isSelected && styles.voiceOptionActive]}
-                    onPress={() => setSelectedVoiceURI(v.id)}
-                  >
-                    <Text style={styles.voiceOptionText}>
-                      {isSelected ? '● ' : '○ '}
-                      {v.name} ({v.lang})
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
+            <View style={{ gap: 10 }}>
+              {/* Language Dropdown */}
+              <View>
+                <Text style={styles.subLabel}>Language</Text>
+                <TouchableOpacity
+                  style={styles.dropdownBtn}
+                  onPress={() => setOpenMenu(openMenu === 'lang' ? null : 'lang')}
+                >
+                  <Text style={styles.dropdownText} numberOfLines={1}>
+                    {selectedLang ? formatLangLabel(selectedLang) : 'Choose a language'}
+                  </Text>
+                  <Text style={styles.chevron}>{openMenu === 'lang' ? '▲' : '▼'}</Text>
+                </TouchableOpacity>
+
+                {openMenu === 'lang' && (
+                  <ScrollView style={styles.dropdownList} nestedScrollEnabled>
+                    {languages.map((lang) => {
+                      const active = lang === selectedLang;
+                      return (
+                        <TouchableOpacity
+                          key={lang}
+                          style={[styles.dropdownItem, active && styles.dropdownItemActive]}
+                          onPress={() => handleSelectLanguage(lang)}
+                        >
+                          <Text style={styles.dropdownItemText} numberOfLines={1}>
+                            {active ? '● ' : ''}{formatLangLabel(lang)}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+              </View>
+
+              {/* Voice Dropdown */}
+              <View>
+                <Text style={styles.subLabel}>Voice</Text>
+                <TouchableOpacity
+                  style={styles.dropdownBtn}
+                  onPress={() => setOpenMenu(openMenu === 'voice' ? null : 'voice')}
+                >
+                  <Text style={styles.dropdownText} numberOfLines={1}>
+                    {activeVoiceObj ? activeVoiceObj.name : 'Choose a voice'}
+                  </Text>
+                  <Text style={styles.chevron}>{openMenu === 'voice' ? '▲' : '▼'}</Text>
+                </TouchableOpacity>
+
+                {openMenu === 'voice' && (
+                  <ScrollView style={styles.dropdownList} nestedScrollEnabled>
+                    {voicesForSelectedLang.map((v) => {
+                      const active = activeVoiceObj && v.id === activeVoiceObj.id;
+                      return (
+                        <TouchableOpacity
+                          key={v.id}
+                          style={[styles.dropdownItem, active && styles.dropdownItemActive]}
+                          onPress={() => handleSelectVoice(v.id)}
+                        >
+                          <Text style={styles.dropdownItemText} numberOfLines={1}>
+                            {active ? '● ' : ''}{v.name}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+              </View>
             </View>
           )}
         </View>
@@ -377,13 +502,41 @@ const styles = StyleSheet.create({
   card: { backgroundColor: '#1c1c1e', borderRadius: 16, padding: 16, gap: 12 },
   fileName: { color: '#ccc', fontSize: 15, fontWeight: '600', textAlign: 'center' },
   label: { color: '#ccc', fontSize: 14, fontWeight: '600' },
+  subLabel: { color: '#999', fontSize: 12, fontWeight: '600', marginBottom: 4 },
   row: { flexDirection: 'row', gap: 10, justifyContent: 'space-between' },
   rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   refreshLink: { color: '#0a84ff', fontSize: 14, fontWeight: '600' },
   hintText: { color: '#aaa', fontSize: 13, lineHeight: 18 },
-  voiceOption: { backgroundColor: '#2c2c2e', padding: 12, borderRadius: 10 },
-  voiceOptionActive: { backgroundColor: '#0a84ff' },
-  voiceOptionText: { color: '#fff', fontSize: 14, fontWeight: '500' },
+  dropdownBtn: {
+    backgroundColor: '#2c2c2e',
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  dropdownText: { color: '#fff', fontSize: 14, fontWeight: '500', flex: 1 },
+  chevron: { color: '#aaa', fontSize: 12 },
+  dropdownList: {
+    maxHeight: 200,
+    backgroundColor: '#252527',
+    borderRadius: 10,
+    marginTop: 6,
+    borderWidth: 1,
+    borderColor: '#3a3a3c',
+  },
+  dropdownItem: {
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderBottomWidth: 1,
+    borderBottomColor: '#323234',
+  },
+  dropdownItemActive: {
+    backgroundColor: '#0a84ff',
+  },
+  dropdownItemText: { color: '#fff', fontSize: 14 },
   primaryBtn: { backgroundColor: '#0a84ff', padding: 15, borderRadius: 12, alignItems: 'center' },
   smallBtn: { flex: 1, backgroundColor: '#2c2c2e', padding: 12, borderRadius: 10, alignItems: 'center' },
   playBtn: { backgroundColor: '#30d158', padding: 18, borderRadius: 14, alignItems: 'center' },
