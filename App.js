@@ -13,8 +13,9 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
-import { File } from 'expo-file-system';
-import { setAudioModeAsync } from 'expo-audio';
+import { File, Paths } from 'expo-file-system';
+import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
+import * as SecureStore from 'expo-secure-store';
 import * as Speech from 'expo-speech';
 import { WebView } from 'react-native-webview';
 import { extractTextFromPdfBytes } from './utils/pdfTextExtractor';
@@ -69,11 +70,6 @@ function formatFileSize(bytes) {
 
 function pickBestVoiceForLang(voices, langCode) {
   const matching = voices.filter((v) => v.lang === langCode);
-  if (!matching.length && langCode.toLowerCase().startsWith('az')) {
-    // iOS may not provide an Azerbaijani system voice. Use Turkish as the
-    // closest installed fallback so Azerbaijani remains selectable.
-    return voices.find((v) => v.lang.toLowerCase().startsWith('tr')) || null;
-  }
   if (!matching.length) return null;
 
   if (langCode.toLowerCase().startsWith('az')) {
@@ -110,26 +106,32 @@ function pickDefaultVoice(voices) {
   return babek || anyAz || anyTr || anyEn || voices[0];
 }
 
-function normalizeAzerbaijaniForTurkishSpeech(text) {
-  // Approximate Azerbaijani-only letters with sounds a Turkish voice knows.
-  const normalizedText = text
-    // Also handle these two characters when PDF text was decoded with the
-    // legacy encoding used by an earlier version of the reader.
-    .replace(/\u0419\u2122/g, 'e')
-    .replace(/\u0416\u040F/g, 'E');
-  return normalizedText.replace(/[\u0259\u018FxXqQwW]/g, (letter) => {
-    const replacements = {
-      '\u0259': 'e',
-      '\u018F': 'E',
-      x: 'h',
-      X: 'H',
-      q: 'g',
-      Q: 'G',
-      w: 'v',
-      W: 'V',
-    };
-    return replacements[letter];
-  });
+const ELEVENLABS_API_KEY_STORAGE = 'elevenlabs-api-key';
+
+function getElevenLabsErrorMessage(body, status, action) {
+  const detail = body.detail?.message || body.detail || body.message;
+  if (typeof detail === 'string') return detail;
+  if (typeof detail?.message === 'string') return detail.message;
+  return `${action} failed (${status}).`;
+}
+
+async function fetchElevenLabsAzerbaijaniVoices(apiKey) {
+  const response = await fetch(
+    'https://api.elevenlabs.io/v2/voices?language=az&page_size=100&include_total_count=false',
+    { headers: { 'xi-api-key': apiKey } }
+  );
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(
+      getElevenLabsErrorMessage(body, response.status, 'ElevenLabs voice lookup')
+    );
+  }
+  const body = await response.json();
+  return (body.voices || []).map((voice) => ({
+    id: voice.voice_id,
+    name: voice.name,
+    lang: 'az',
+  }));
 }
 
 async function fetchNormalizedVoices() {
@@ -244,12 +246,19 @@ export default function App() {
   const [speed, setSpeed] = useState(1.0);
 
   const [allVoices, setAllVoices] = useState([]);
+  const [elevenLabsVoices, setElevenLabsVoices] = useState([]);
+  const [elevenLabsKeyInput, setElevenLabsKeyInput] = useState('');
+  const [hasElevenLabsKey, setHasElevenLabsKey] = useState(false);
+  const [isLoadingElevenLabs, setIsLoadingElevenLabs] = useState(false);
   const [selectedLang, setSelectedLang] = useState('');
   const [selectedVoiceId, setSelectedVoiceId] = useState('');
   const [openMenu, setOpenMenu] = useState(null); // 'lang' | 'voice' | null
 
   const speechSessionRef = useRef(0);
   const selectedLangRef = useRef('');
+  const elevenLabsPlayerRef = useRef(null);
+  const elevenLabsPlaybackFinishRef = useRef(null);
+  const elevenLabsRequestRef = useRef(null);
 
   useEffect(() => {
     selectedLangRef.current = selectedLang;
@@ -278,6 +287,101 @@ export default function App() {
       // Ignore transient voice loading errors
     }
   }, [applyLoadedVoices]);
+
+  const loadElevenLabsVoices = useCallback(async (apiKey) => {
+    setIsLoadingElevenLabs(true);
+    try {
+      const voices = await fetchElevenLabsAzerbaijaniVoices(apiKey);
+      if (!voices.length) {
+        throw new Error(
+          'No Azerbaijani voices are available for this ElevenLabs account.'
+        );
+      }
+      setElevenLabsVoices(voices);
+      setSelectedVoiceId((current) =>
+        voices.some((voice) => voice.id === current) ? current : voices[0].id
+      );
+      return voices;
+    } finally {
+      setIsLoadingElevenLabs(false);
+    }
+  }, []);
+
+  const saveElevenLabsKey = async () => {
+    const apiKey = elevenLabsKeyInput.trim();
+    if (!apiKey) {
+      Alert.alert('API key needed', 'Paste your ElevenLabs API key first.');
+      return;
+    }
+    setIsLoadingElevenLabs(true);
+    try {
+      const voices = await fetchElevenLabsAzerbaijaniVoices(apiKey);
+      if (!voices.length) {
+        throw new Error(
+          'This account has no Azerbaijani voices available. Check your ElevenLabs account.'
+        );
+      }
+      await SecureStore.setItemAsync(ELEVENLABS_API_KEY_STORAGE, apiKey);
+      setHasElevenLabsKey(true);
+      setElevenLabsVoices(voices);
+      setSelectedLang('az-AZ');
+      selectedLangRef.current = 'az-AZ';
+      setSelectedVoiceId(voices[0].id);
+      setElevenLabsKeyInput('');
+      setOpenMenu(null);
+    } catch (err) {
+      Alert.alert('ElevenLabs setup failed', err?.message || 'Check the API key and try again.');
+    } finally {
+      setIsLoadingElevenLabs(false);
+    }
+  };
+
+  const refreshElevenLabsVoices = async () => {
+    try {
+      const apiKey = await SecureStore.getItemAsync(ELEVENLABS_API_KEY_STORAGE);
+      if (!apiKey) {
+        setHasElevenLabsKey(false);
+        return;
+      }
+      await loadElevenLabsVoices(apiKey);
+    } catch (err) {
+      Alert.alert('ElevenLabs error', err?.message || 'Could not load Azerbaijani voices.');
+    }
+  };
+
+  const removeElevenLabsKey = async () => {
+    try {
+      await SecureStore.deleteItemAsync(ELEVENLABS_API_KEY_STORAGE);
+      setHasElevenLabsKey(false);
+      setElevenLabsVoices([]);
+      setSelectedVoiceId('');
+    } catch (err) {
+      Alert.alert('Unable to remove key', err?.message || 'Try again.');
+    }
+  };
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    let active = true;
+    SecureStore.getItemAsync(ELEVENLABS_API_KEY_STORAGE)
+      .then((apiKey) => {
+        if (!active || !apiKey) return;
+        setHasElevenLabsKey(true);
+        return fetchElevenLabsAzerbaijaniVoices(apiKey).then((voices) => {
+          if (!active) return;
+          setElevenLabsVoices(voices);
+          if (voices.length) {
+            setSelectedVoiceId((current) =>
+              voices.some((voice) => voice.id === current) ? current : voices[0].id
+            );
+          }
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -319,6 +423,8 @@ export default function App() {
   useEffect(() => {
     return () => {
       speechSessionRef.current += 1;
+      elevenLabsRequestRef.current?.abort();
+      elevenLabsPlaybackFinishRef.current?.('stopped');
       if (
         Platform.OS === 'web' &&
         typeof window !== 'undefined' &&
@@ -336,7 +442,7 @@ export default function App() {
       new Set(allVoices.map((v) => v.lang).filter(Boolean))
     );
     if (
-      allVoices.some((v) => v.lang.toLowerCase().startsWith('tr')) &&
+      Platform.OS !== 'web' &&
       !uniqueLangs.some((lang) => lang.toLowerCase().startsWith('az'))
     ) {
       uniqueLangs.push('az-AZ');
@@ -355,22 +461,32 @@ export default function App() {
   }, [allVoices]);
 
   const voicesForSelectedLang = useMemo(() => {
-    if (
-      selectedLang.toLowerCase().startsWith('az') &&
-      !allVoices.some((v) => v.lang.toLowerCase().startsWith('az'))
-    ) {
-      return allVoices.filter((v) => v.lang.toLowerCase().startsWith('tr'));
+    if (selectedLang.toLowerCase().startsWith('az')) {
+      if (Platform.OS === 'web') {
+        return allVoices.filter((v) => v.lang.toLowerCase().startsWith('az'));
+      }
+      return elevenLabsVoices;
     }
     return allVoices.filter((v) => v.lang === selectedLang);
-  }, [allVoices, selectedLang]);
+  }, [allVoices, elevenLabsVoices, selectedLang]);
 
   const activeVoiceObj = useMemo(() => {
+    if (selectedLang.toLowerCase().startsWith('az')) {
+      if (Platform.OS === 'web') {
+        return allVoices.find((v) => v.id === selectedVoiceId) || null;
+      }
+      return (
+        elevenLabsVoices.find((v) => v.id === selectedVoiceId) ||
+        elevenLabsVoices[0] ||
+        null
+      );
+    }
     return (
       allVoices.find((v) => v.id === selectedVoiceId) ||
       voicesForSelectedLang[0] ||
       null
     );
-  }, [allVoices, selectedVoiceId, voicesForSelectedLang]);
+  }, [allVoices, elevenLabsVoices, selectedLang, selectedVoiceId, voicesForSelectedLang]);
 
   const readAccessUri = useMemo(() => {
     if (!pdfUri) return undefined;
@@ -382,6 +498,8 @@ export default function App() {
     speechSessionRef.current += 1;
     setSpeechStatus('idle');
     setSpeechProgress({ current: 0, total: 0 });
+    elevenLabsRequestRef.current?.abort();
+    elevenLabsPlaybackFinishRef.current?.('stopped');
     try {
       if (
         Platform.OS === 'web' &&
@@ -399,6 +517,12 @@ export default function App() {
 
   const handleSelectLanguage = (langCode) => {
     setSelectedLang(langCode);
+    selectedLangRef.current = langCode;
+    if (langCode.toLowerCase().startsWith('az') && Platform.OS !== 'web') {
+      setSelectedVoiceId(elevenLabsVoices[0]?.id || '');
+      setOpenMenu(null);
+      return;
+    }
     const best = pickBestVoiceForLang(allVoices, langCode);
     setSelectedVoiceId(best ? best.id : '');
     setOpenMenu(null);
@@ -561,23 +685,164 @@ export default function App() {
     }
 
     const sessionId = speechSessionRef.current;
-    const usesTurkishVoice = activeVoiceObj?.lang.toLowerCase().startsWith('tr');
-    const isAzerbaijaniWithTurkishVoice =
-      usesTurkishVoice &&
-      (selectedLang.toLowerCase().startsWith('az') ||
-        /[\u0259\u018F]/.test(cleanText));
-    const textToRead = isAzerbaijaniWithTurkishVoice
-      ? normalizeAzerbaijaniForTurkishSpeech(cleanText)
-      : cleanText;
+    const isAzerbaijani =
+      Platform.OS !== 'web' && selectedLang.toLowerCase().startsWith('az');
+    const textToRead = cleanText;
 
     const platformMax =
       Number.isFinite(Speech.maxSpeechInputLength) &&
       Speech.maxSpeechInputLength > 0
         ? Speech.maxSpeechInputLength
         : 4000;
-    const maxChunk = Platform.OS === 'web' ? 220 : Math.min(1200, platformMax);
+    const maxChunk = isAzerbaijani
+      ? 1800
+      : Platform.OS === 'web'
+        ? 220
+        : Math.min(1200, platformMax);
     const chunks = splitTextForSpeech(textToRead, maxChunk);
     if (!chunks.length) return;
+
+    if (isAzerbaijani) {
+      let apiKey;
+      try {
+        apiKey = await SecureStore.getItemAsync(ELEVENLABS_API_KEY_STORAGE);
+      } catch (err) {
+        Alert.alert('ElevenLabs unavailable', err?.message || 'Unable to read the saved API key.');
+        return;
+      }
+      if (!apiKey) {
+        Alert.alert(
+          'Connect ElevenLabs',
+          'Enter your ElevenLabs API key in Language & Voice to read Azerbaijani aloud.'
+        );
+        return;
+      }
+      if (!activeVoiceObj?.id) {
+        Alert.alert(
+          'Choose an Azerbaijani voice',
+          'Connect your ElevenLabs account and load its Azerbaijani voices first.'
+        );
+        return;
+      }
+
+      setSpeechStatus('speaking');
+      setSpeechProgress({ current: 1, total: chunks.length });
+
+      for (let i = 0; i < chunks.length; i++) {
+        if (speechSessionRef.current !== sessionId) return;
+        setSpeechProgress({ current: i + 1, total: chunks.length });
+        const controller = new AbortController();
+        elevenLabsRequestRef.current = controller;
+
+        try {
+          const response = await fetch(
+            `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(activeVoiceObj.id)}?output_format=mp3_44100_128&enable_logging=false`,
+            {
+              method: 'POST',
+              headers: {
+                'xi-api-key': apiKey,
+                'Content-Type': 'application/json',
+                Accept: 'audio/mpeg',
+              },
+              body: JSON.stringify({
+                text: chunks[i],
+                model_id: 'eleven_v3',
+                language_code: 'az',
+              }),
+              signal: controller.signal,
+            }
+          );
+
+          if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(
+              getElevenLabsErrorMessage(
+                body,
+                response.status,
+                'ElevenLabs speech generation'
+              )
+            );
+          }
+
+          const audioBytes = new Uint8Array(await response.arrayBuffer());
+          if (speechSessionRef.current !== sessionId) return;
+
+          const audioFile = new File(
+            Paths.cache,
+            `elevenlabs-az-${sessionId}-${i}.mp3`
+          );
+          audioFile.create({ overwrite: true, intermediates: true });
+          await audioFile.write(audioBytes);
+          if (speechSessionRef.current !== sessionId) {
+            audioFile.delete();
+            return;
+          }
+
+          const player = createAudioPlayer(null);
+          elevenLabsPlayerRef.current = player;
+          const outcome = await new Promise((resolve) => {
+            let settled = false;
+            let started = false;
+            let subscription;
+            const timeout = setTimeout(
+              () => finish({ status: 'error', message: 'Audio playback timed out.' }),
+              120000
+            );
+            const finish = (result) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              subscription?.remove();
+              player.remove();
+              audioFile.delete();
+              if (elevenLabsPlayerRef.current === player) {
+                elevenLabsPlayerRef.current = null;
+              }
+              if (elevenLabsPlaybackFinishRef.current === finish) {
+                elevenLabsPlaybackFinishRef.current = null;
+              }
+              resolve(result);
+            };
+
+            subscription = player.addListener('playbackStatusUpdate', (status) => {
+              if (status.error) {
+                finish({ status: 'error', message: status.error });
+                return;
+              }
+              if (status.isLoaded && !started) {
+                started = true;
+                player.setPlaybackRate(speed);
+                player.play();
+              }
+              if (started && status.didJustFinish) finish({ status: 'done' });
+            });
+            elevenLabsPlaybackFinishRef.current = finish;
+            player.replace(audioFile.uri);
+          });
+
+          if (outcome.status === 'stopped' || speechSessionRef.current !== sessionId) {
+            return;
+          }
+          if (outcome.status === 'error') throw new Error(outcome.message);
+        } catch (err) {
+          if (speechSessionRef.current !== sessionId) return;
+          const message =
+            err?.message || 'Unable to generate Azerbaijani speech with ElevenLabs.';
+          Alert.alert('Azerbaijani speech failed', message);
+          break;
+        } finally {
+          if (elevenLabsRequestRef.current === controller) {
+            elevenLabsRequestRef.current = null;
+          }
+        }
+      }
+
+      if (speechSessionRef.current === sessionId) {
+        setSpeechStatus('idle');
+        setSpeechProgress({ current: 0, total: 0 });
+      }
+      return;
+    }
 
     if (Platform.OS === 'web') {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -719,6 +984,8 @@ export default function App() {
       if (speechStatus === 'speaking') {
         if (Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.pause();
+        } else if (selectedLang.toLowerCase().startsWith('az')) {
+          elevenLabsPlayerRef.current?.pause();
         } else {
           await Speech.pause();
         }
@@ -726,6 +993,8 @@ export default function App() {
       } else if (speechStatus === 'paused') {
         if (Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.resume();
+        } else if (selectedLang.toLowerCase().startsWith('az')) {
+          elevenLabsPlayerRef.current?.play();
         } else {
           await Speech.resume();
         }
@@ -883,13 +1152,66 @@ export default function App() {
         <View style={styles.card}>
           <View style={styles.rowBetween}>
             <Text style={styles.label}>
-              Language & Voice ({languages.length} langs · {allVoices.length}{' '}
+              Language & Voice ({languages.length} langs ·{' '}
+              {allVoices.length + elevenLabsVoices.length}{' '}
               voices)
             </Text>
             <TouchableOpacity onPress={refreshVoices}>
               <Text style={styles.refreshLink}>↻ Refresh</Text>
             </TouchableOpacity>
           </View>
+
+          {Platform.OS !== 'web' && (
+            <View style={styles.elevenLabsSetup}>
+              <Text style={styles.subLabel}>Azerbaijani AI voice · ElevenLabs</Text>
+              <Text style={styles.hintText}>
+                Connect your account once. The key is saved in this device’s
+                secure storage; Azerbaijani text is sent to ElevenLabs for audio
+                generation.
+              </Text>
+              {hasElevenLabsKey ? (
+                <View style={styles.row}>
+                  <TouchableOpacity
+                    style={[styles.smallBtn, styles.flex1]}
+                    onPress={refreshElevenLabsVoices}
+                    disabled={isLoadingElevenLabs}
+                  >
+                    <Text style={styles.btnText}>
+                      {isLoadingElevenLabs ? 'Loading…' : 'Reload AZ voices'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.smallBtn, styles.removeKeyBtn]}
+                    onPress={removeElevenLabsKey}
+                  >
+                    <Text style={styles.btnText}>Remove key</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <>
+                  <TextInput
+                    style={styles.apiKeyInput}
+                    value={elevenLabsKeyInput}
+                    onChangeText={setElevenLabsKeyInput}
+                    placeholder="Paste ElevenLabs API key"
+                    placeholderTextColor="#777"
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                  <TouchableOpacity
+                    style={[styles.smallBtn, isLoadingElevenLabs && styles.disabledBtn]}
+                    onPress={saveElevenLabsKey}
+                    disabled={isLoadingElevenLabs}
+                  >
+                    <Text style={styles.btnText}>
+                      {isLoadingElevenLabs ? 'Connecting…' : 'Connect ElevenLabs'}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+          )}
 
           {languages.length === 0 ? (
             <Text style={styles.hintText}>
@@ -982,10 +1304,9 @@ export default function App() {
               </View>
               </View>
               {selectedLang.toLowerCase().startsWith('az') &&
-                !allVoices.some((v) => v.lang.toLowerCase().startsWith('az')) && (
+                !elevenLabsVoices.length && (
                   <Text style={styles.hintText}>
-                    Azerbaijani uses your installed Turkish voice with Azerbaijani
-                    letters adjusted for Turkish pronunciation.
+                    Connect ElevenLabs above to load native Azerbaijani AI voices.
                   </Text>
                 )}
             </>
@@ -1161,6 +1482,23 @@ const styles = StyleSheet.create({
   refreshLink: { color: '#0a84ff', fontSize: 14, fontWeight: '600' },
   progressBadge: { color: '#30d158', fontSize: 12, fontWeight: '600' },
   hintText: { color: '#aaa', fontSize: 13, lineHeight: 18 },
+  elevenLabsSetup: {
+    backgroundColor: '#252527',
+    borderRadius: 12,
+    padding: 12,
+    gap: 8,
+  },
+  apiKeyInput: {
+    backgroundColor: '#1c1c1e',
+    color: '#fff',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#3a3a3c',
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    fontSize: 14,
+  },
+  removeKeyBtn: { flex: 0.8, backgroundColor: '#8e3030' },
   warningBox: {
     backgroundColor: '#2c2210',
     borderColor: '#ff9f0a',

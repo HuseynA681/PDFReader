@@ -21,7 +21,8 @@
           "recordAudioAndroid": false,
           "enableBackgroundPlayback": true
         }
-      ]
+      ],
+      "expo-secure-store"
     ]
   }
 }
