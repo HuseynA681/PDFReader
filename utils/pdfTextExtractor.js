@@ -1247,7 +1247,29 @@ function extractTextFromContentStream(streamBytes, resourcesMap, reader, depth =
     if (token && token.__type === 'op') {
       const op = token.name;
 
-      if (op === 'BT') {
+      if (op === 'BI') {
+        // Skip inline image data: BI ... ID <binary> EI
+        const idPos = subReader.findSequence(pos, 'ID');
+        if (idPos !== -1) {
+          let scan = idPos + 2;
+          if (scan < subReader.len && PDF_WHITESPACE.has(subReader.bytes[scan])) {
+            scan++;
+          }
+          while (scan + 2 < subReader.len) {
+            if (
+              PDF_WHITESPACE.has(subReader.bytes[scan]) &&
+              subReader.bytes[scan + 1] === 0x45 && // 'E'
+              subReader.bytes[scan + 2] === 0x49 && // 'I'
+              (scan + 3 >= subReader.len || PDF_WHITESPACE.has(subReader.bytes[scan + 3]))
+            ) {
+              pos = scan + 3;
+              break;
+            }
+            scan++;
+          }
+          if (scan + 2 >= subReader.len) pos = subReader.len;
+        }
+      } else if (op === 'BT') {
         inText = true;
         lastY = null;
       } else if (op === 'ET') {

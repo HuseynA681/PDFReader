@@ -218,21 +218,25 @@ export default function App() {
   const [openMenu, setOpenMenu] = useState(null); // 'lang' | 'voice' | null
 
   const speechSessionRef = useRef(0);
+  const selectedLangRef = useRef('');
+
+  useEffect(() => {
+    selectedLangRef.current = selectedLang;
+  }, [selectedLang]);
 
   const applyLoadedVoices = useCallback((voices) => {
     if (!voices.length) return;
     setAllVoices(voices);
-    setSelectedLang((prevLang) => {
-      if (prevLang && voices.some((v) => v.lang === prevLang)) {
-        return prevLang;
-      }
-      const defaultVoice = pickDefaultVoice(voices);
-      if (defaultVoice) {
-        setSelectedVoiceId(defaultVoice.id);
-        return defaultVoice.lang;
-      }
-      return '';
-    });
+    const currentLang = selectedLangRef.current;
+    if (currentLang && voices.some((v) => v.lang === currentLang)) {
+      return;
+    }
+    const defaultVoice = pickDefaultVoice(voices);
+    if (defaultVoice) {
+      selectedLangRef.current = defaultVoice.lang;
+      setSelectedLang(defaultVoice.lang);
+      setSelectedVoiceId(defaultVoice.id);
+    }
   }, []);
 
   const refreshVoices = useCallback(async () => {
@@ -429,10 +433,10 @@ export default function App() {
           ...options,
           onDone: () => finish('done'),
           onStopped: () => finish('stopped'),
-          onError: () => finish('error'),
+          onError: (err) => finish({ status: 'error', message: err?.message }),
         });
-      } catch {
-        finish('error');
+      } catch (err) {
+        finish({ status: 'error', message: err?.message });
       }
     });
   };
@@ -446,19 +450,24 @@ export default function App() {
         resolve(outcome);
       };
 
-      const utterance = new SpeechSynthesisUtterance(text);
-      if (matchedNative) {
-        utterance.voice = matchedNative;
-        utterance.lang = matchedNative.lang;
-      } else if (lang) {
-        utterance.lang = lang;
-      }
-      utterance.rate = rate;
-      utterance.onend = () => finish('done');
-      utterance.onerror = () => finish('error');
+      try {
+        const utterance = new SpeechSynthesisUtterance(text);
+        if (matchedNative) {
+          utterance.voice = matchedNative;
+          utterance.lang = matchedNative.lang;
+        } else if (lang) {
+          utterance.lang = lang;
+        }
+        utterance.rate = rate;
+        utterance.onend = () => finish({ status: 'done' });
+        utterance.onerror = (event) =>
+          finish({ status: 'error', error: event?.error || 'unknown' });
 
-      window.currentUtterance = utterance;
-      window.speechSynthesis.speak(utterance);
+        window.currentUtterance = utterance;
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        finish({ status: 'error', error: err?.message || 'speak-failed' });
+      }
     });
   };
 
@@ -473,7 +482,22 @@ export default function App() {
     }
 
     setOpenMenu(null);
-    await stopSpeech();
+
+    const wasActive =
+      speechStatus !== 'idle' ||
+      (Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        (window.speechSynthesis.speaking || window.speechSynthesis.pending)) ||
+      (Platform.OS !== 'web' && (await Speech.isSpeakingAsync().catch(() => false)));
+
+    if (wasActive) {
+      await stopSpeech();
+      // Give native/browser speech engine a moment to finish cancelling before queuing new speech
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    } else {
+      speechSessionRef.current += 1;
+    }
 
     const sessionId = speechSessionRef.current;
     const isTurkishVoice =
@@ -487,7 +511,8 @@ export default function App() {
       Speech.maxSpeechInputLength > 0
         ? Speech.maxSpeechInputLength
         : 4000;
-    const chunks = splitTextForSpeech(textToRead, Math.min(1200, platformMax));
+    const maxChunk = Platform.OS === 'web' ? 220 : Math.min(1200, platformMax);
+    const chunks = splitTextForSpeech(textToRead, maxChunk);
     if (!chunks.length) return;
 
     if (Platform.OS === 'web') {
@@ -496,11 +521,15 @@ export default function App() {
         return;
       }
 
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+
       setSpeechStatus('speaking');
       setSpeechProgress({ current: 1, total: chunks.length });
 
       const nativeVoices = window.speechSynthesis.getVoices();
-      const matchedNative = activeVoiceObj
+      let matchedNative = activeVoiceObj
         ? nativeVoices.find(
             (v) =>
               v.name === activeVoiceObj.name && v.lang === activeVoiceObj.lang
@@ -510,14 +539,39 @@ export default function App() {
       for (let i = 0; i < chunks.length; i++) {
         if (speechSessionRef.current !== sessionId) return;
         setSpeechProgress({ current: i + 1, total: chunks.length });
-        const outcome = await speakChunkWeb(
+
+        let res = await speakChunkWeb(
           chunks[i],
           matchedNative,
           selectedLang,
           speed
         );
-        if (speechSessionRef.current !== sessionId || outcome === 'stopped') {
+
+        // Retry with browser default voice if the chosen voice failed
+        if (
+          res.status === 'error' &&
+          res.error !== 'canceled' &&
+          res.error !== 'interrupted' &&
+          matchedNative &&
+          speechSessionRef.current === sessionId
+        ) {
+          matchedNative = null;
+          res = await speakChunkWeb(chunks[i], null, selectedLang, speed);
+        }
+
+        if (
+          speechSessionRef.current !== sessionId ||
+          res.error === 'canceled' ||
+          res.error === 'interrupted'
+        ) {
           return;
+        }
+        if (res.status === 'error') {
+          Alert.alert(
+            'Speech Error',
+            `Browser speech synthesis failed (${res.error}). Try selecting a different local voice.`
+          );
+          break;
         }
       }
 
@@ -534,30 +588,52 @@ export default function App() {
     const baseLanguage = activeVoiceObj
       ? activeVoiceObj.lang
       : selectedLang || undefined;
+    let useExplicitVoice = Boolean(activeVoiceObj?.id);
+    let useLanguage = Boolean(baseLanguage);
 
     for (let i = 0; i < chunks.length; i++) {
       if (speechSessionRef.current !== sessionId) return;
       setSpeechProgress({ current: i + 1, total: chunks.length });
 
       let outcome = await speakChunkNative(chunks[i], {
-        voice: activeVoiceObj ? activeVoiceObj.id : undefined,
-        language: baseLanguage,
+        voice: useExplicitVoice ? activeVoiceObj.id : undefined,
+        language: useLanguage ? baseLanguage : undefined,
         rate: speed,
       });
 
-      // Fallback without explicit voice identifier if device voice became unavailable
-      if (outcome === 'error' && activeVoiceObj && speechSessionRef.current === sessionId) {
+      // Fallback without explicit voice identifier if device voice failed
+      if (
+        typeof outcome === 'object' &&
+        outcome.status === 'error' &&
+        useExplicitVoice &&
+        speechSessionRef.current === sessionId
+      ) {
+        useExplicitVoice = false;
         outcome = await speakChunkNative(chunks[i], {
-          language: baseLanguage,
+          language: useLanguage ? baseLanguage : undefined,
           rate: speed,
         });
+      }
+
+      // Second fallback using device default language/voice
+      if (
+        typeof outcome === 'object' &&
+        outcome.status === 'error' &&
+        useLanguage &&
+        speechSessionRef.current === sessionId
+      ) {
+        useLanguage = false;
+        outcome = await speakChunkNative(chunks[i], { rate: speed });
       }
 
       if (speechSessionRef.current !== sessionId || outcome === 'stopped') {
         return;
       }
-      if (outcome === 'error') {
-        Alert.alert('Speech Error', 'Unable to speak text with the selected voice.');
+      if (typeof outcome === 'object' && outcome.status === 'error') {
+        Alert.alert(
+          'Speech Error',
+          outcome.message || 'Unable to speak text with the selected voice.'
+        );
         break;
       }
     }
@@ -667,6 +743,12 @@ export default function App() {
               </Text>
             )}
           </View>
+
+          {hasReadableText && (
+            <Text style={styles.hintText} numberOfLines={2}>
+              Ready ({wordCount.toLocaleString()} words): {extractedText.trim()}
+            </Text>
+          )}
 
           <View style={styles.row}>
             {!isReadingActive ? (
