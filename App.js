@@ -1,45 +1,22 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
-  StyleSheet, Text, View, TouchableOpacity, TextInput,
-  SafeAreaView, Alert, ActivityIndicator, ScrollView, Platform
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  TextInput,
+  SafeAreaView,
+  Alert,
+  ActivityIndicator,
+  ScrollView,
+  Platform,
 } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
-import * as FileSystem from 'expo-file-system';
+import { File } from 'expo-file-system';
 import * as Speech from 'expo-speech';
 import { WebView } from 'react-native-webview';
-
-const PDF_EXTRACTOR_HTML = `
-<!DOCTYPE html>
-<html>
-<head>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-</head>
-<body>
-<script>
-  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-
-  async function extractText(base64Data) {
-    try {
-      const binary = atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-
-      const pdf = await pdfjsLib.getDocument({ data: bytes }).promise;
-      let fullText = '';
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const content = await page.getTextContent();
-        fullText += content.items.map(item => item.str).join(' ') + '\\n\\n';
-      }
-      window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'SUCCESS', text: fullText.trim() }));
-    } catch (err) {
-      window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ERROR', message: err.message }));
-    }
-  }
-</script>
-</body>
-</html>
-`;
+import { extractTextFromPdfBytes } from './utils/pdfTextExtractor';
 
 const regionNames =
   typeof Intl !== 'undefined' && Intl.DisplayNames
@@ -61,23 +38,178 @@ function formatLangLabel(langCode) {
     if (languageNames && baseLang) {
       langLabel = languageNames.of(baseLang) || langLabel;
     }
-  } catch (e) {}
+  } catch {
+    // Fallback to raw code
+  }
 
   let regionLabel = '';
   try {
     if (regionNames && region) {
       regionLabel = regionNames.of(region.toUpperCase()) || region.toUpperCase();
     }
-  } catch (e) {}
+  } catch {
+    // Fallback to raw region
+  }
 
-  return regionLabel ? `${langLabel} (${regionLabel}) · ${normalized}` : `${langLabel} · ${normalized}`;
+  return regionLabel
+    ? `${langLabel} (${regionLabel}) · ${normalized}`
+    : `${langLabel} · ${normalized}`;
+}
+
+function formatFileSize(bytes) {
+  if (typeof bytes !== 'number' || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function pickBestVoiceForLang(voices, langCode) {
+  const matching = voices.filter((v) => v.lang === langCode);
+  if (!matching.length) return null;
+
+  if (langCode.toLowerCase().startsWith('az')) {
+    return (
+      matching.find((v) => v.name.toLowerCase().includes('babek')) ||
+      matching.find((v) => !v.name.toLowerCase().includes('banu')) ||
+      matching[0]
+    );
+  }
+
+  if (langCode.toLowerCase().startsWith('tr')) {
+    return (
+      matching.find(
+        (v) =>
+          v.name.toLowerCase().includes('ahmet') ||
+          v.name.toLowerCase().includes('cem')
+      ) || matching[0]
+    );
+  }
+
+  return matching[0];
+}
+
+function pickDefaultVoice(voices) {
+  if (!voices.length) return null;
+  const babek = voices.find(
+    (v) =>
+      v.lang.toLowerCase().startsWith('az') &&
+      v.name.toLowerCase().includes('babek')
+  );
+  const anyAz = voices.find((v) => v.lang.toLowerCase().startsWith('az'));
+  const anyTr = voices.find((v) => v.lang.toLowerCase().startsWith('tr'));
+  const anyEn = voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+  return babek || anyAz || anyTr || anyEn || voices[0];
+}
+
+async function fetchNormalizedVoices() {
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return [];
+    }
+    const voices = window.speechSynthesis.getVoices();
+    return voices.map((v, idx) => ({
+      id: v.voiceURI || `${v.name}-${v.lang}-${idx}`,
+      name: v.name,
+      lang: v.lang,
+    }));
+  }
+
+  const voices = await Speech.getAvailableVoicesAsync();
+  return voices.map((v, idx) => ({
+    id: v.identifier || `${v.name}-${v.language}-${idx}`,
+    name: v.name,
+    lang: v.language,
+  }));
+}
+
+/**
+ * Splits long text into natural paragraph/sentence chunks safe for AVSpeechSynthesizer
+ * and Speech.maxSpeechInputLength, enabling fast startup and chunk progress tracking.
+ */
+function splitTextForSpeech(text, maxChunkLength) {
+  const limit = Math.max(200, maxChunkLength || 1200);
+  const paragraphs = text
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const chunks = [];
+  let buffer = '';
+
+  const flushBuffer = () => {
+    const trimmed = buffer.trim();
+    if (trimmed) chunks.push(trimmed);
+    buffer = '';
+  };
+
+  const pushSentence = (sentence) => {
+    if (sentence.length <= limit) {
+      if (!buffer) {
+        buffer = sentence;
+      } else if (buffer.length + 1 + sentence.length <= limit) {
+        buffer += ' ' + sentence;
+      } else {
+        flushBuffer();
+        buffer = sentence;
+      }
+      return;
+    }
+
+    // Long sentence without punctuation: split on word boundaries
+    flushBuffer();
+    const words = sentence.split(/\s+/);
+    let wordBuf = '';
+    for (const word of words) {
+      if (word.length > limit) {
+        if (wordBuf) {
+          chunks.push(wordBuf);
+          wordBuf = '';
+        }
+        for (let i = 0; i < word.length; i += limit) {
+          chunks.push(word.slice(i, i + limit));
+        }
+      } else if (!wordBuf) {
+        wordBuf = word;
+      } else if (wordBuf.length + 1 + word.length <= limit) {
+        wordBuf += ' ' + word;
+      } else {
+        chunks.push(wordBuf);
+        wordBuf = word;
+      }
+    }
+    if (wordBuf) chunks.push(wordBuf);
+  };
+
+  for (const para of paragraphs) {
+    const sentences = para.match(/[^.!?]+[.!?]*\s*/g) || [para];
+    for (const rawSentence of sentences) {
+      const sentence = rawSentence.trim();
+      if (sentence) pushSentence(sentence);
+    }
+    flushBuffer();
+  }
+
+  return chunks;
 }
 
 export default function App() {
   const [fileName, setFileName] = useState('No PDF selected');
+  const [fileSizeLabel, setFileSizeLabel] = useState('');
+  const [pdfUri, setPdfUri] = useState(null);
   const [extractedText, setExtractedText] = useState('');
+  const [pdfMeta, setPdfMeta] = useState({
+    pageCount: 0,
+    extractedPageCount: 0,
+    warning: null,
+  });
   const [isExtracting, setIsExtracting] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [webViewError, setWebViewError] = useState(null);
+
+  const [activeTab, setActiveTab] = useState('pdf'); // 'pdf' | 'text'
+  const [isExpandedPreview, setIsExpandedPreview] = useState(false);
+
+  const [speechStatus, setSpeechStatus] = useState('idle'); // 'idle' | 'speaking' | 'paused'
+  const [speechProgress, setSpeechProgress] = useState({ current: 0, total: 0 });
   const [speed, setSpeed] = useState(1.0);
 
   const [allVoices, setAllVoices] = useState([]);
@@ -85,80 +217,89 @@ export default function App() {
   const [selectedVoiceId, setSelectedVoiceId] = useState('');
   const [openMenu, setOpenMenu] = useState(null); // 'lang' | 'voice' | null
 
-  const webViewRef = useRef(null);
-  const stopFlagRef = useRef(false);
+  const speechSessionRef = useRef(0);
 
-  const pickBestVoiceForLang = (voices, langCode) => {
-    const matching = voices.filter(v => v.lang === langCode);
-    if (!matching.length) return null;
-
-    if (langCode.toLowerCase().startsWith('az')) {
-      return (
-        matching.find(v => v.name.toLowerCase().includes('babek')) ||
-        matching.find(v => !v.name.toLowerCase().includes('banu')) ||
-        matching[0]
-      );
-    }
-
-    if (langCode.toLowerCase().startsWith('tr')) {
-      return (
-        matching.find(v => v.name.toLowerCase().includes('ahmet') || v.name.toLowerCase().includes('cem')) ||
-        matching[0]
-      );
-    }
-
-    return matching[0];
-  };
-
-  const loadVoices = async () => {
-    let normalizedVoices = [];
-
-    if (Platform.OS === 'web' && 'speechSynthesis' in window) {
-      const voices = window.speechSynthesis.getVoices();
-      if (!voices.length) return;
-      normalizedVoices = voices.map((v, idx) => ({
-        id: v.voiceURI || `${v.name}-${v.lang}-${idx}`,
-        name: v.name,
-        lang: v.lang,
-      }));
-    } else {
-      const voices = await Speech.getAvailableVoicesAsync();
-      if (!voices.length) return;
-      normalizedVoices = voices.map((v, idx) => ({
-        id: v.identifier || `${v.name}-${v.language}-${idx}`,
-        name: v.name,
-        lang: v.language,
-      }));
-    }
-
-    setAllVoices(normalizedVoices);
-
-    if (!selectedLang) {
-      const babek = normalizedVoices.find(
-        v => v.lang.toLowerCase().startsWith('az') && v.name.toLowerCase().includes('babek')
-      );
-      const anyAz = normalizedVoices.find(v => v.lang.toLowerCase().startsWith('az'));
-      const anyTr = normalizedVoices.find(v => v.lang.toLowerCase().startsWith('tr'));
-      const defaultVoice = babek || anyAz || anyTr || normalizedVoices[0];
-
-      if (defaultVoice) {
-        setSelectedLang(defaultVoice.lang);
-        setSelectedVoiceId(defaultVoice.id);
+  const applyLoadedVoices = useCallback((voices) => {
+    if (!voices.length) return;
+    setAllVoices(voices);
+    setSelectedLang((prevLang) => {
+      if (prevLang && voices.some((v) => v.lang === prevLang)) {
+        return prevLang;
       }
+      const defaultVoice = pickDefaultVoice(voices);
+      if (defaultVoice) {
+        setSelectedVoiceId(defaultVoice.id);
+        return defaultVoice.lang;
+      }
+      return '';
+    });
+  }, []);
+
+  const refreshVoices = useCallback(async () => {
+    try {
+      const voices = await fetchNormalizedVoices();
+      applyLoadedVoices(voices);
+    } catch {
+      // Ignore transient voice loading errors
     }
-  };
+  }, [applyLoadedVoices]);
 
   useEffect(() => {
-    loadVoices();
-    if (Platform.OS === 'web' && 'speechSynthesis' in window) {
-      window.speechSynthesis.onvoiceschanged = loadVoices;
-      const timer = setTimeout(loadVoices, 1000);
-      return () => clearTimeout(timer);
+    let active = true;
+
+    fetchNormalizedVoices()
+      .then((voices) => {
+        if (active) applyLoadedVoices(voices);
+      })
+      .catch(() => {});
+
+    if (
+      Platform.OS === 'web' &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window
+    ) {
+      const handleVoicesChanged = () => {
+        fetchNormalizedVoices()
+          .then((voices) => {
+            if (active) applyLoadedVoices(voices);
+          })
+          .catch(() => {});
+      };
+      window.speechSynthesis.onvoiceschanged = handleVoicesChanged;
+      const timer = setTimeout(handleVoicesChanged, 1000);
+      return () => {
+        active = false;
+        clearTimeout(timer);
+        if (window.speechSynthesis.onvoiceschanged === handleVoicesChanged) {
+          window.speechSynthesis.onvoiceschanged = null;
+        }
+      };
     }
+
+    return () => {
+      active = false;
+    };
+  }, [applyLoadedVoices]);
+
+  useEffect(() => {
+    return () => {
+      speechSessionRef.current += 1;
+      if (
+        Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window
+      ) {
+        window.speechSynthesis.cancel();
+      } else {
+        Speech.stop().catch(() => {});
+      }
+    };
   }, []);
 
   const languages = useMemo(() => {
-    const uniqueLangs = Array.from(new Set(allVoices.map(v => v.lang).filter(Boolean)));
+    const uniqueLangs = Array.from(
+      new Set(allVoices.map((v) => v.lang).filter(Boolean))
+    );
     return uniqueLangs.sort((a, b) => {
       const aIsAz = a.toLowerCase().startsWith('az') ? -1 : 0;
       const bIsAz = b.toLowerCase().startsWith('az') ? -1 : 0;
@@ -173,12 +314,41 @@ export default function App() {
   }, [allVoices]);
 
   const voicesForSelectedLang = useMemo(() => {
-    return allVoices.filter(v => v.lang === selectedLang);
+    return allVoices.filter((v) => v.lang === selectedLang);
   }, [allVoices, selectedLang]);
 
   const activeVoiceObj = useMemo(() => {
-    return allVoices.find(v => v.id === selectedVoiceId) || voicesForSelectedLang[0] || null;
+    return (
+      allVoices.find((v) => v.id === selectedVoiceId) ||
+      voicesForSelectedLang[0] ||
+      null
+    );
   }, [allVoices, selectedVoiceId, voicesForSelectedLang]);
+
+  const readAccessUri = useMemo(() => {
+    if (!pdfUri) return undefined;
+    const slashIdx = pdfUri.lastIndexOf('/');
+    return slashIdx > 0 ? pdfUri.slice(0, slashIdx + 1) : pdfUri;
+  }, [pdfUri]);
+
+  const stopSpeech = useCallback(async () => {
+    speechSessionRef.current += 1;
+    setSpeechStatus('idle');
+    setSpeechProgress({ current: 0, total: 0 });
+    try {
+      if (
+        Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window
+      ) {
+        window.speechSynthesis.cancel();
+      } else {
+        await Speech.stop();
+      }
+    } catch {
+      // Ignore stop errors
+    }
+  }, []);
 
   const handleSelectLanguage = (langCode) => {
     setSelectedLang(langCode);
@@ -199,183 +369,400 @@ export default function App() {
         copyToCacheDirectory: true,
       });
 
-      if (result.canceled) return;
-      const file = result.assets[0];
-      setFileName(file.name);
+      if (result.canceled || !result.assets?.length) return;
+      const picked = result.assets[0];
+
+      await stopSpeech();
+      setFileName(picked.name || 'Selected PDF');
+      setFileSizeLabel(formatFileSize(picked.size));
+      setPdfUri(picked.uri);
+      setWebViewError(null);
       setIsExtracting(true);
       setExtractedText('');
+      setPdfMeta({ pageCount: 0, extractedPageCount: 0, warning: null });
+      setActiveTab('pdf');
 
+      let pdfBytes;
       if (Platform.OS === 'web') {
-        if (!window.pdfjsLib) {
-          await new Promise((resolve) => {
-            const script = document.createElement('script');
-            script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-            script.onload = resolve;
-            document.head.appendChild(script);
-          });
-          window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-        }
-        const response = await fetch(file.uri);
-        const arrayBuffer = await response.arrayBuffer();
-        const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-        let fullText = '';
-        for (let i = 1; i <= pdf.numPages; i++) {
-          const page = await pdf.getPage(i);
-          const content = await page.getTextContent();
-          fullText += content.items.map((item) => item.str).join(' ') + '\n\n';
-        }
-        setExtractedText(fullText.trim());
-        setIsExtracting(false);
+        const response = await fetch(picked.uri);
+        pdfBytes = new Uint8Array(await response.arrayBuffer());
       } else {
-        const base64 = await FileSystem.readAsStringAsync(file.uri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        webViewRef.current?.injectJavaScript(`extractText("${base64}"); true;`);
+        const localFile = new File(picked.uri);
+        pdfBytes = await localFile.bytes();
+      }
+
+      const extraction = extractTextFromPdfBytes(pdfBytes);
+      setExtractedText(extraction.text);
+      setPdfMeta({
+        pageCount: extraction.pageCount,
+        extractedPageCount: extraction.extractedPageCount,
+        warning: extraction.warning,
+      });
+
+      if (extraction.warning && !extraction.text) {
+        Alert.alert('PDF Notice', extraction.warning);
       }
     } catch (err) {
+      const message = err?.message || 'Unknown error while reading PDF.';
+      setPdfMeta({
+        pageCount: 0,
+        extractedPageCount: 0,
+        warning: `Failed to read PDF: ${message}`,
+      });
+      Alert.alert('Error', `Failed to read file: ${message}`);
+    } finally {
       setIsExtracting(false);
-      Alert.alert('Error', 'Failed to read file: ' + err.message);
     }
   };
 
-  const handleWebViewMessage = (event) => {
-    setIsExtracting(false);
-    const data = JSON.parse(event.nativeEvent.data);
-    if (data.type === 'SUCCESS') {
-      setExtractedText(data.text);
-    } else {
-      Alert.alert('PDF Error', data.message);
-    }
-  };
+  const speakChunkNative = (text, options) => {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
 
-  const toggleSpeech = async () => {
-    if (isSpeaking) {
-      stopFlagRef.current = true;
-      if (Platform.OS === 'web') {
-        window.speechSynthesis.cancel();
-      } else {
-        Speech.stop();
+      try {
+        Speech.speak(text, {
+          ...options,
+          onDone: () => finish('done'),
+          onStopped: () => finish('stopped'),
+          onError: () => finish('error'),
+        });
+      } catch {
+        finish('error');
       }
-      setIsSpeaking(false);
+    });
+  };
+
+  const speakChunkWeb = (text, matchedNative, lang, rate) => {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
+
+      const utterance = new SpeechSynthesisUtterance(text);
+      if (matchedNative) {
+        utterance.voice = matchedNative;
+        utterance.lang = matchedNative.lang;
+      } else if (lang) {
+        utterance.lang = lang;
+      }
+      utterance.rate = rate;
+      utterance.onend = () => finish('done');
+      utterance.onerror = () => finish('error');
+
+      window.currentUtterance = utterance;
+      window.speechSynthesis.speak(utterance);
+    });
+  };
+
+  const startSpeech = async () => {
+    const cleanText = extractedText.trim();
+    if (!cleanText) {
+      Alert.alert(
+        'Nothing to Read',
+        'No text is available to read aloud. Pick a PDF with selectable text or enter text in the Extracted Text tab.'
+      );
       return;
     }
 
-    const cleanText = extractedText.trim();
-    if (!cleanText) return;
-
-    stopFlagRef.current = false;
     setOpenMenu(null);
+    await stopSpeech();
 
-    const isTurkishVoice = activeVoiceObj && activeVoiceObj.lang.toLowerCase().startsWith('tr');
+    const sessionId = speechSessionRef.current;
+    const isTurkishVoice =
+      activeVoiceObj && activeVoiceObj.lang.toLowerCase().startsWith('tr');
     const textToRead = isTurkishVoice
       ? cleanText.replace(/ə/g, 'e').replace(/Ə/g, 'E')
       : cleanText;
 
+    const platformMax =
+      Number.isFinite(Speech.maxSpeechInputLength) &&
+      Speech.maxSpeechInputLength > 0
+        ? Speech.maxSpeechInputLength
+        : 4000;
+    const chunks = splitTextForSpeech(textToRead, Math.min(1200, platformMax));
+    if (!chunks.length) return;
+
     if (Platform.OS === 'web') {
-      if (!('speechSynthesis' in window)) {
-        alert('Text-to-speech not supported in this browser.');
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        Alert.alert('Unsupported', 'Text-to-speech is not supported in this browser.');
         return;
       }
 
-      window.speechSynthesis.cancel();
-      setIsSpeaking(true);
+      setSpeechStatus('speaking');
+      setSpeechProgress({ current: 1, total: chunks.length });
 
       const nativeVoices = window.speechSynthesis.getVoices();
       const matchedNative = activeVoiceObj
-        ? nativeVoices.find(v => v.name === activeVoiceObj.name && v.lang === activeVoiceObj.lang) ||
-          nativeVoices.find(v => v.voiceURI === activeVoiceObj.id)
+        ? nativeVoices.find(
+            (v) =>
+              v.name === activeVoiceObj.name && v.lang === activeVoiceObj.lang
+          ) || nativeVoices.find((v) => v.voiceURI === activeVoiceObj.id)
         : null;
 
-      const chunks = textToRead.match(/[^.!?]+[.!?]+|[^.!?]+/g) || [textToRead];
-
       for (let i = 0; i < chunks.length; i++) {
-        if (stopFlagRef.current) break;
-        const part = chunks[i].trim();
-        if (!part) continue;
+        if (speechSessionRef.current !== sessionId) return;
+        setSpeechProgress({ current: i + 1, total: chunks.length });
+        const outcome = await speakChunkWeb(
+          chunks[i],
+          matchedNative,
+          selectedLang,
+          speed
+        );
+        if (speechSessionRef.current !== sessionId || outcome === 'stopped') {
+          return;
+        }
+      }
 
-        await new Promise((resolve) => {
-          const utterance = new SpeechSynthesisUtterance(part);
-          if (matchedNative) {
-            utterance.voice = matchedNative;
-            utterance.lang = matchedNative.lang;
-          } else if (selectedLang) {
-            utterance.lang = selectedLang;
-          }
-          utterance.rate = speed;
+      if (speechSessionRef.current === sessionId) {
+        setSpeechStatus('idle');
+        setSpeechProgress({ current: 0, total: 0 });
+      }
+      return;
+    }
 
-          utterance.onend = () => resolve();
-          utterance.onerror = () => resolve();
+    setSpeechStatus('speaking');
+    setSpeechProgress({ current: 1, total: chunks.length });
 
-          window.currentUtterance = utterance;
-          window.speechSynthesis.speak(utterance);
+    const baseLanguage = activeVoiceObj
+      ? activeVoiceObj.lang
+      : selectedLang || undefined;
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (speechSessionRef.current !== sessionId) return;
+      setSpeechProgress({ current: i + 1, total: chunks.length });
+
+      let outcome = await speakChunkNative(chunks[i], {
+        voice: activeVoiceObj ? activeVoiceObj.id : undefined,
+        language: baseLanguage,
+        rate: speed,
+      });
+
+      // Fallback without explicit voice identifier if device voice became unavailable
+      if (outcome === 'error' && activeVoiceObj && speechSessionRef.current === sessionId) {
+        outcome = await speakChunkNative(chunks[i], {
+          language: baseLanguage,
+          rate: speed,
         });
       }
 
-      setIsSpeaking(false);
-    } else {
-      setIsSpeaking(true);
-      Speech.speak(textToRead, {
-        voice: activeVoiceObj ? activeVoiceObj.id : undefined,
-        language: activeVoiceObj ? activeVoiceObj.lang : selectedLang || undefined,
-        rate: speed,
-        onDone: () => setIsSpeaking(false),
-        onStopped: () => setIsSpeaking(false),
-        onError: () => setIsSpeaking(false),
-      });
+      if (speechSessionRef.current !== sessionId || outcome === 'stopped') {
+        return;
+      }
+      if (outcome === 'error') {
+        Alert.alert('Speech Error', 'Unable to speak text with the selected voice.');
+        break;
+      }
+    }
+
+    if (speechSessionRef.current === sessionId) {
+      setSpeechStatus('idle');
+      setSpeechProgress({ current: 0, total: 0 });
+    }
+  };
+
+  const togglePauseResume = async () => {
+    if (speechStatus === 'idle') return;
+    try {
+      if (speechStatus === 'speaking') {
+        if (Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.pause();
+        } else {
+          await Speech.pause();
+        }
+        setSpeechStatus('paused');
+      } else if (speechStatus === 'paused') {
+        if (Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.resume();
+        } else {
+          await Speech.resume();
+        }
+        setSpeechStatus('speaking');
+      }
+    } catch {
+      // Ignore pause/resume errors on unsupported platforms
     }
   };
 
   const changeSpeed = (delta) => {
-    setSpeed((prev) => Math.min(1.5, Math.max(0.7, Number((prev + delta).toFixed(1)))));
+    setSpeed((prev) =>
+      Math.min(2.0, Math.max(0.5, Number((prev + delta).toFixed(1))))
+    );
   };
+
+  const isReadingActive = speechStatus === 'speaking' || speechStatus === 'paused';
+  const hasReadableText = extractedText.trim().length > 0;
+  const wordCount = hasReadableText
+    ? extractedText.trim().split(/\s+/).length
+    : 0;
 
   return (
     <SafeAreaView style={styles.container}>
-      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+      <StatusBar style="light" />
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        keyboardShouldPersistTaps="handled"
+      >
         <Text style={styles.title}>Presentation Reader</Text>
-        <Text style={styles.subtitle}>Pick your presentation PDF to listen aloud</Text>
+        <Text style={styles.subtitle}>
+          Pick a PDF from Files to view on-device and listen aloud
+        </Text>
 
-        {/* PDF Picker Card */}
+        {/* PDF Picker & Status Card */}
         <View style={styles.card}>
-          <Text style={styles.fileName} numberOfLines={1}>{fileName}</Text>
-          <TouchableOpacity style={styles.primaryBtn} onPress={pickPDF} disabled={isExtracting}>
+          <Text style={styles.fileName} numberOfLines={1}>
+            {fileName}
+          </Text>
+          {(fileSizeLabel || pdfMeta.pageCount > 0) && (
+            <Text style={styles.metaText}>
+              {[
+                fileSizeLabel,
+                pdfMeta.pageCount > 0
+                  ? `${pdfMeta.pageCount} ${pdfMeta.pageCount === 1 ? 'page' : 'pages'}`
+                  : '',
+                wordCount > 0 ? `${wordCount.toLocaleString()} words` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </Text>
+          )}
+          <TouchableOpacity
+            style={styles.primaryBtn}
+            onPress={pickPDF}
+            disabled={isExtracting}
+          >
             {isExtracting ? (
-              <ActivityIndicator color="#fff" />
+              <View style={styles.rowCenter}>
+                <ActivityIndicator color="#fff" size="small" />
+                <Text style={styles.btnText}>Reading PDF...</Text>
+              </View>
             ) : (
-              <Text style={styles.btnText}>Select PDF File</Text>
+              <Text style={styles.btnText}>
+                {pdfUri ? 'Choose Another PDF' : 'Select PDF from Files'}
+              </Text>
             )}
           </TouchableOpacity>
+          {pdfMeta.warning && (
+            <View style={styles.warningBox}>
+              <Text style={styles.warningText}>{pdfMeta.warning}</Text>
+            </View>
+          )}
         </View>
 
-        {/* Compact Language & Voice Dropdown Card */}
+        {/* Playback Controls */}
+        <View style={styles.card}>
+          <View style={styles.rowBetween}>
+            <Text style={styles.label}>Speech Controls</Text>
+            {isReadingActive && speechProgress.total > 0 && (
+              <Text style={styles.progressBadge}>
+                {speechStatus === 'paused' ? 'Paused · ' : ''}
+                Part {speechProgress.current} of {speechProgress.total}
+              </Text>
+            )}
+          </View>
+
+          <View style={styles.row}>
+            {!isReadingActive ? (
+              <TouchableOpacity
+                style={[
+                  styles.playBtn,
+                  styles.flex1,
+                  !hasReadableText && styles.disabledBtn,
+                ]}
+                onPress={startSpeech}
+                disabled={!hasReadableText || isExtracting}
+              >
+                <Text style={styles.playBtnText}>▶ Read Aloud</Text>
+              </TouchableOpacity>
+            ) : (
+              <>
+                <TouchableOpacity
+                  style={[styles.pauseBtn, styles.flex1]}
+                  onPress={togglePauseResume}
+                >
+                  <Text style={styles.playBtnText}>
+                    {speechStatus === 'paused' ? '▶ Resume' : '❚❚ Pause'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.stopBtn, styles.flex1]}
+                  onPress={stopSpeech}
+                >
+                  <Text style={styles.playBtnText}>■ Stop</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+
+          <View style={styles.divider} />
+
+          <Text style={styles.subLabel}>
+            Reading Speed: {speed.toFixed(1)}x
+          </Text>
+          <View style={styles.row}>
+            <TouchableOpacity
+              style={styles.smallBtn}
+              onPress={() => changeSpeed(-0.1)}
+            >
+              <Text style={styles.btnText}>- Slower</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.smallBtn}
+              onPress={() => setSpeed(1.0)}
+            >
+              <Text style={styles.btnText}>1.0x</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.smallBtn}
+              onPress={() => changeSpeed(0.1)}
+            >
+              <Text style={styles.btnText}>+ Faster</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {/* Language & Voice Card */}
         <View style={styles.card}>
           <View style={styles.rowBetween}>
             <Text style={styles.label}>
-              Language & Voice ({languages.length} langs · {allVoices.length} voices)
+              Language & Voice ({languages.length} langs · {allVoices.length}{' '}
+              voices)
             </Text>
-            <TouchableOpacity onPress={loadVoices}>
+            <TouchableOpacity onPress={refreshVoices}>
               <Text style={styles.refreshLink}>↻ Refresh</Text>
             </TouchableOpacity>
           </View>
 
           {languages.length === 0 ? (
             <Text style={styles.hintText}>
-              Loading system voices... If none appear, tap Refresh or check browser/device voice settings.
+              Loading device voices... If none appear, tap Refresh or check iOS
+              Settings → Accessibility → Spoken Content → Voices.
             </Text>
           ) : (
-            <View style={{ gap: 10 }}>
-              {/* Language Dropdown */}
+            <View style={styles.dropdownGroup}>
               <View>
                 <Text style={styles.subLabel}>Language</Text>
                 <TouchableOpacity
                   style={styles.dropdownBtn}
-                  onPress={() => setOpenMenu(openMenu === 'lang' ? null : 'lang')}
+                  onPress={() =>
+                    setOpenMenu(openMenu === 'lang' ? null : 'lang')
+                  }
                 >
                   <Text style={styles.dropdownText} numberOfLines={1}>
-                    {selectedLang ? formatLangLabel(selectedLang) : 'Choose a language'}
+                    {selectedLang
+                      ? formatLangLabel(selectedLang)
+                      : 'Choose a language'}
                   </Text>
-                  <Text style={styles.chevron}>{openMenu === 'lang' ? '▲' : '▼'}</Text>
+                  <Text style={styles.chevron}>
+                    {openMenu === 'lang' ? '▲' : '▼'}
+                  </Text>
                 </TouchableOpacity>
 
                 {openMenu === 'lang' && (
@@ -385,11 +772,15 @@ export default function App() {
                       return (
                         <TouchableOpacity
                           key={lang}
-                          style={[styles.dropdownItem, active && styles.dropdownItemActive]}
+                          style={[
+                            styles.dropdownItem,
+                            active && styles.dropdownItemActive,
+                          ]}
                           onPress={() => handleSelectLanguage(lang)}
                         >
                           <Text style={styles.dropdownItemText} numberOfLines={1}>
-                            {active ? '● ' : ''}{formatLangLabel(lang)}
+                            {active ? '● ' : ''}
+                            {formatLangLabel(lang)}
                           </Text>
                         </TouchableOpacity>
                       );
@@ -398,17 +789,20 @@ export default function App() {
                 )}
               </View>
 
-              {/* Voice Dropdown */}
               <View>
                 <Text style={styles.subLabel}>Voice</Text>
                 <TouchableOpacity
                   style={styles.dropdownBtn}
-                  onPress={() => setOpenMenu(openMenu === 'voice' ? null : 'voice')}
+                  onPress={() =>
+                    setOpenMenu(openMenu === 'voice' ? null : 'voice')
+                  }
                 >
                   <Text style={styles.dropdownText} numberOfLines={1}>
                     {activeVoiceObj ? activeVoiceObj.name : 'Choose a voice'}
                   </Text>
-                  <Text style={styles.chevron}>{openMenu === 'voice' ? '▲' : '▼'}</Text>
+                  <Text style={styles.chevron}>
+                    {openMenu === 'voice' ? '▲' : '▼'}
+                  </Text>
                 </TouchableOpacity>
 
                 {openMenu === 'voice' && (
@@ -418,11 +812,15 @@ export default function App() {
                       return (
                         <TouchableOpacity
                           key={v.id}
-                          style={[styles.dropdownItem, active && styles.dropdownItemActive]}
+                          style={[
+                            styles.dropdownItem,
+                            active && styles.dropdownItemActive,
+                          ]}
                           onPress={() => handleSelectVoice(v.id)}
                         >
                           <Text style={styles.dropdownItemText} numberOfLines={1}>
-                            {active ? '● ' : ''}{v.name}
+                            {active ? '● ' : ''}
+                            {v.name}
                           </Text>
                         </TouchableOpacity>
                       );
@@ -434,79 +832,184 @@ export default function App() {
           )}
         </View>
 
-        {/* Speed Card */}
+        {/* PDF Preview & Extracted Text Tabs */}
         <View style={styles.card}>
-          <Text style={styles.label}>Reading Speed: {speed.toFixed(1)}x</Text>
-          <View style={styles.row}>
-            <TouchableOpacity style={styles.smallBtn} onPress={() => changeSpeed(-0.1)}>
-              <Text style={styles.btnText}>- Slower</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.smallBtn} onPress={() => setSpeed(1.0)}>
-              <Text style={styles.btnText}>1.0x</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.smallBtn} onPress={() => changeSpeed(0.1)}>
-              <Text style={styles.btnText}>+ Faster</Text>
-            </TouchableOpacity>
+          <View style={styles.rowBetween}>
+            <View style={styles.tabBar}>
+              <TouchableOpacity
+                style={[
+                  styles.tabBtn,
+                  activeTab === 'pdf' && styles.tabBtnActive,
+                ]}
+                onPress={() => setActiveTab('pdf')}
+              >
+                <Text
+                  style={[
+                    styles.tabText,
+                    activeTab === 'pdf' && styles.tabTextActive,
+                  ]}
+                >
+                  PDF Preview
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.tabBtn,
+                  activeTab === 'text' && styles.tabBtnActive,
+                ]}
+                onPress={() => setActiveTab('text')}
+              >
+                <Text
+                  style={[
+                    styles.tabText,
+                    activeTab === 'text' && styles.tabTextActive,
+                  ]}
+                >
+                  Extracted Text
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {activeTab === 'pdf' && pdfUri && (
+              <TouchableOpacity
+                onPress={() => setIsExpandedPreview((prev) => !prev)}
+              >
+                <Text style={styles.refreshLink}>
+                  {isExpandedPreview ? 'Compact' : 'Expand'}
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
-        </View>
 
-        {/* Play / Stop Button */}
-        <TouchableOpacity
-          style={[
-            styles.playBtn,
-            isSpeaking && styles.stopBtn,
-            !extractedText.trim() && styles.disabledBtn,
-          ]}
-          onPress={toggleSpeech}
-          disabled={!extractedText.trim()}
-        >
-          <Text style={styles.playBtnText}>
-            {isSpeaking ? '■ Stop Reading' : '▶ Read Aloud'}
-          </Text>
-        </TouchableOpacity>
-
-        {/* Extracted Text Box */}
-        <View style={styles.card}>
-          <Text style={styles.label}>Extracted Text (Editable)</Text>
-          <TextInput
-            style={styles.textArea}
-            multiline
-            value={extractedText}
-            onChangeText={setExtractedText}
-            placeholder="Your presentation text will appear here..."
-            placeholderTextColor="#666"
-          />
+          {activeTab === 'pdf' ? (
+            pdfUri ? (
+              webViewError ? (
+                <View style={styles.emptyPreview}>
+                  <Text style={styles.warningText}>
+                    Preview unavailable: {webViewError}
+                  </Text>
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.webViewContainer,
+                    isExpandedPreview && styles.webViewContainerExpanded,
+                  ]}
+                >
+                  {Platform.OS === 'web' ? (
+                    React.createElement('iframe', {
+                      src: pdfUri,
+                      title: fileName,
+                      style: {
+                        width: '100%',
+                        height: '100%',
+                        border: 'none',
+                        borderRadius: 10,
+                        backgroundColor: '#fff',
+                      },
+                    })
+                  ) : (
+                    <WebView
+                      key={pdfUri}
+                      source={{ uri: pdfUri }}
+                      allowingReadAccessToURL={readAccessUri}
+                      originWhitelist={['*']}
+                      style={styles.pdfWebView}
+                      startInLoadingState
+                      nestedScrollEnabled
+                      renderLoading={() => (
+                        <View style={styles.webViewLoading}>
+                          <ActivityIndicator color="#0a84ff" size="small" />
+                          <Text style={styles.hintText}>
+                            Rendering PDF on-device...
+                          </Text>
+                        </View>
+                      )}
+                      onError={(syntheticEvent) => {
+                        setWebViewError(
+                          syntheticEvent.nativeEvent?.description ||
+                            'Unable to display PDF.'
+                        );
+                      }}
+                    />
+                  )}
+                </View>
+              )
+            ) : (
+              <View style={styles.emptyPreview}>
+                <Text style={styles.hintText}>
+                  Select a PDF file above to view it here on-device.
+                </Text>
+              </View>
+            )
+          ) : (
+            <View style={styles.textSection}>
+              <Text style={styles.subLabel}>
+                {extractedText.length.toLocaleString()} characters (editable)
+              </Text>
+              <TextInput
+                style={styles.textArea}
+                multiline
+                value={extractedText}
+                onChangeText={setExtractedText}
+                placeholder="Extracted PDF text will appear here. You can also edit or paste text manually..."
+                placeholderTextColor="#666"
+              />
+            </View>
+          )}
         </View>
       </ScrollView>
-
-      {/* Hidden PDF.js Worker for iOS */}
-      {Platform.OS !== 'web' && (
-        <View style={{ height: 0, width: 0, overflow: 'hidden' }}>
-          <WebView
-            ref={webViewRef}
-            originWhitelist={['*']}
-            source={{ html: PDF_EXTRACTOR_HTML }}
-            onMessage={handleWebViewMessage}
-          />
-        </View>
-      )}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#111' },
-  scroll: { padding: 20, gap: 16 },
+  scroll: { padding: 20, gap: 16, paddingBottom: 36 },
   title: { fontSize: 28, fontWeight: 'bold', color: '#fff' },
-  subtitle: { fontSize: 15, color: '#aaa', marginBottom: 8 },
+  subtitle: { fontSize: 15, color: '#aaa', marginBottom: 4 },
   card: { backgroundColor: '#1c1c1e', borderRadius: 16, padding: 16, gap: 12 },
-  fileName: { color: '#ccc', fontSize: 15, fontWeight: '600', textAlign: 'center' },
-  label: { color: '#ccc', fontSize: 14, fontWeight: '600' },
-  subLabel: { color: '#999', fontSize: 12, fontWeight: '600', marginBottom: 4 },
+  fileName: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  metaText: { color: '#8e8e93', fontSize: 13, textAlign: 'center' },
+  label: { color: '#e5e5ea', fontSize: 14, fontWeight: '600' },
+  subLabel: {
+    color: '#98989d',
+    fontSize: 12,
+    fontWeight: '600',
+    marginBottom: 4,
+  },
   row: { flexDirection: 'row', gap: 10, justifyContent: 'space-between' },
-  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  rowBetween: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 8,
+  },
+  rowCenter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  flex1: { flex: 1 },
+  divider: { height: 1, backgroundColor: '#2c2c2e', marginVertical: 2 },
   refreshLink: { color: '#0a84ff', fontSize: 14, fontWeight: '600' },
+  progressBadge: { color: '#30d158', fontSize: 12, fontWeight: '600' },
   hintText: { color: '#aaa', fontSize: 13, lineHeight: 18 },
+  warningBox: {
+    backgroundColor: '#2c2210',
+    borderColor: '#ff9f0a',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+  },
+  warningText: { color: '#ffd60a', fontSize: 13, lineHeight: 18 },
+  dropdownGroup: { gap: 10 },
   dropdownBtn: {
     backgroundColor: '#2c2c2e',
     borderRadius: 10,
@@ -533,19 +1036,93 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#323234',
   },
-  dropdownItemActive: {
-    backgroundColor: '#0a84ff',
-  },
+  dropdownItemActive: { backgroundColor: '#0a84ff' },
   dropdownItemText: { color: '#fff', fontSize: 14 },
-  primaryBtn: { backgroundColor: '#0a84ff', padding: 15, borderRadius: 12, alignItems: 'center' },
-  smallBtn: { flex: 1, backgroundColor: '#2c2c2e', padding: 12, borderRadius: 10, alignItems: 'center' },
-  playBtn: { backgroundColor: '#30d158', padding: 18, borderRadius: 14, alignItems: 'center' },
-  stopBtn: { backgroundColor: '#ff453a' },
+  primaryBtn: {
+    backgroundColor: '#0a84ff',
+    padding: 15,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  smallBtn: {
+    flex: 1,
+    backgroundColor: '#2c2c2e',
+    padding: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  playBtn: {
+    backgroundColor: '#30d158',
+    padding: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  pauseBtn: {
+    backgroundColor: '#ff9f0a',
+    padding: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  stopBtn: {
+    backgroundColor: '#ff453a',
+    padding: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
   disabledBtn: { opacity: 0.35 },
-  btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  playBtnText: { color: '#fff', fontSize: 19, fontWeight: 'bold' },
+  btnText: { color: '#fff', fontSize: 15, fontWeight: '600' },
+  playBtnText: { color: '#fff', fontSize: 17, fontWeight: 'bold' },
+  tabBar: {
+    flexDirection: 'row',
+    backgroundColor: '#2c2c2e',
+    borderRadius: 10,
+    padding: 3,
+    gap: 4,
+  },
+  tabBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  tabBtnActive: { backgroundColor: '#0a84ff' },
+  tabText: { color: '#aaa', fontSize: 13, fontWeight: '600' },
+  tabTextActive: { color: '#fff' },
+  webViewContainer: {
+    height: 400,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: '#fff',
+  },
+  webViewContainerExpanded: { height: 600 },
+  pdfWebView: { flex: 1, backgroundColor: '#fff' },
+  webViewLoading: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#1c1c1e',
+    gap: 8,
+  },
+  emptyPreview: {
+    height: 140,
+    borderRadius: 12,
+    backgroundColor: '#252527',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  textSection: { gap: 6 },
   textArea: {
-    backgroundColor: '#2c2c2e', color: '#fff', borderRadius: 10,
-    padding: 12, height: 200, textAlignVertical: 'top', fontSize: 15
-  }
+    backgroundColor: '#2c2c2e',
+    color: '#fff',
+    borderRadius: 10,
+    padding: 12,
+    height: 260,
+    textAlignVertical: 'top',
+    fontSize: 15,
+    lineHeight: 21,
+  },
 });
